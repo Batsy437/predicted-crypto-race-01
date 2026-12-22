@@ -47,11 +47,14 @@ UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537
 START_EQUITY = 100_000.0
 # symbol -> (basket weight, kraken pair)
 BASKET = {
-    "BTC-USD": (0.40, "XBTUSD"),
-    "ETH-USD": (0.25, "ETHUSD"),
-    "SOL-USD": (0.15, "SOLUSD"),
-    "PAXG-USD": (0.20, "PAXGUSD"),
+    "BTC-USD": (0.45, "XBTUSD"),
+    "ETH-USD": (0.27, "ETHUSD"),
+    "SOL-USD": (0.18, "SOLUSD"),
+    "PAXG-USD": (0.10, "PAXGUSD"),
 }
+# predicted.gg caps an order at 10% of the symbol's last-minute traded
+# volume; PAXG is thin, so its orders stay small and accumulate over runs.
+MAX_ORDER_USD = {"PAXG-USD": 250.0}
 MAX_EXPOSURE = 0.20          # hard cap: 20% of equity deployed
 TRANCHE_USD = 6_000.0        # max notional moved per invocation
 MIN_TRADE_USD = 350.0        # ignore dust rebalances (fees/spread)
@@ -163,8 +166,18 @@ def main() -> int:
             order["qty"] = f"{qty:.8f}".rstrip("0").rstrip(".")
         else:
             order["notional"] = f"{notional:.2f}"
-        accepted = curl_json("POST", f"{API}/v1/orders", api_key, order)
-        save_state(state_path, state)  # counter persisted before anything else
+        save_state(state_path, state)  # id is consumed even if refused; never reuse
+        try:
+            accepted = curl_json("POST", f"{API}/v1/orders", api_key, order)
+        except RuntimeError as exc:
+            # A refused order (e.g. liquidity cap) must not kill the step:
+            # record it and let the remaining symbols trade.
+            rec = {"client_order_id": order["client_order_id"], "symbol": symbol,
+                   "side": side, "notional": notional, "qty": qty,
+                   "status": "refused", "error": str(exc)[:200]}
+            log["orders"].append(rec)
+            print(json.dumps(rec))
+            return
         rec = {"client_order_id": order["client_order_id"], "symbol": symbol,
                "side": side, "notional": notional, "qty": qty,
                "status": (accepted.get("order") or {}).get("status"),
@@ -176,6 +189,9 @@ def main() -> int:
         log["action"] = f"flatten:{reason}"
         for symbol, qty in sorted(held.items()):
             if symbol in BASKET and qty > 0:
+                cap = MAX_ORDER_USD.get(symbol)
+                if cap and prices.get(symbol):
+                    qty = min(qty, cap / prices[symbol])
                 place(symbol, "sell", qty=qty)
 
     race_over = now >= SPLIT_ENDS[-1] - FLATTEN_BEFORE
@@ -223,6 +239,7 @@ def main() -> int:
                 break
             share = shortfalls[symbol] / total_shortfall if total_shortfall else 0
             buy_usd = min(shortfalls[symbol], max(MIN_TRADE_USD, TRANCHE_USD * share), budget)
+            buy_usd = min(buy_usd, MAX_ORDER_USD.get(symbol, buy_usd))
             place(symbol, "buy", notional=buy_usd)
             budget -= buy_usd
 
