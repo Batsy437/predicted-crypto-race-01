@@ -15,9 +15,11 @@ Why this shape (MPPM gamma=10 over two 12-hour UTC splits):
     drawdown it also goes to cash instead of gambling back.
   * Exposure is added in tranches and only while BTC's 12-hour trend is not
     falling; a falling trend shrinks the target instead of dip-buying blind.
-  * Positions flatten shortly before each 12-hour split boundary so a good
-    split is banked as realised cash rather than carried as open risk into
-    the next split, then re-enter after the boundary if the trend allows.
+  * Taker fees are 0.1%, so churn is a real cost against a ~$70 paid-place
+    pace: the bot does NOT flatten and re-enter at the split boundary (that
+    round trip would burn ~$40 for no variance reduction if exposure is
+    restored). It only flattens for the profit lock, the drawdown stop, or
+    the end of the race.
   * Every race order carries client_order_id mf1.<commit8>.<n> with a
     persisted counter, so the tagged share stays at 100% of race orders.
 
@@ -176,8 +178,7 @@ def main() -> int:
             if symbol in BASKET and qty > 0:
                 place(symbol, "sell", qty=qty)
 
-    near_split_end = any(end - FLATTEN_BEFORE <= now < end for end in SPLIT_ENDS)
-    race_over = now >= SPLIT_ENDS[-1]
+    race_over = now >= SPLIT_ENDS[-1] - FLATTEN_BEFORE
 
     if state.get("stopped"):
         log["action"] = f"stopped:{state.get('stop_reason')}"
@@ -187,8 +188,8 @@ def main() -> int:
     elif profit <= DRAWDOWN_STOP_USD:
         flatten("drawdown_stop")
         state.update({"stopped": True, "stop_reason": "drawdown_stop"})
-    elif race_over or near_split_end:
-        flatten("split_boundary" if near_split_end else "race_over")
+    elif race_over:
+        flatten("race_over")
     else:
         if profit >= PROFIT_TRIM_USD:
             target_frac = 0.05
@@ -212,12 +213,18 @@ def main() -> int:
                 if sell_qty > 0:
                     place(symbol, "sell", qty=sell_qty)
                     budget -= sell_usd
-        for symbol in sorted(deltas, key=lambda s: -deltas[s]):
-            delta = deltas[symbol]
-            if delta > MIN_TRADE_USD and budget > 0:
-                buy_usd = min(delta, budget)
-                place(symbol, "buy", notional=buy_usd)
-                budget -= buy_usd
+        # Buys share the tranche in proportion to their shortfall, so the
+        # basket stays diversified from the first tranche instead of
+        # concentrating the whole tranche in the largest weight.
+        shortfalls = {s: d for s, d in deltas.items() if d > MIN_TRADE_USD}
+        total_shortfall = sum(shortfalls.values())
+        for symbol in sorted(shortfalls, key=lambda s: -shortfalls[s]):
+            if budget <= 0:
+                break
+            share = shortfalls[symbol] / total_shortfall if total_shortfall else 0
+            buy_usd = min(shortfalls[symbol], max(MIN_TRADE_USD, TRANCHE_USD * share), budget)
+            place(symbol, "buy", notional=buy_usd)
+            budget -= buy_usd
 
     save_state(state_path, state)
     with log_path.open("a") as fh:

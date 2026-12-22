@@ -8,7 +8,7 @@ Northstar Carry: a low-variance, tournament-aware crypto spot bot for the
 24-hour predicted.gg race. Gamma=10 MPPM crushes variance, so this bot never
 bets the book on one direction: it holds a diversified BTC/ETH/SOL/PAXG
 basket capped at 20% of equity, adds only in tranches while the 12-hour
-trend is not falling, flattens to cash before each 12-hour split boundary,
+trend is not falling, avoids fee-burning churn at the split boundary,
 locks in profit by going to cash once clearly ahead of the paid-place pace,
 and cuts to cash on a hard drawdown stop instead of averaging down.
 
